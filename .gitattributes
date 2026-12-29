@@ -1,0 +1,2 @@
+# Keep all files byte-exact (the EFI must stay identical across platforms)
+* -text

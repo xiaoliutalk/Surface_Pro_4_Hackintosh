@@ -1,0 +1,97 @@
+name: Release EFI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, e.g. 1.0.0 (defaults to the VERSION file)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      # The repository uses Git's SHA-256 object format, so checkout v7+ is required.
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Determine version
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            VERSION="$(tr -d ' \r\n' < VERSION)"
+          fi
+          VERSION="${VERSION#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version: '$VERSION' (expected e.g. 1.0.0)"
+            exit 1
+          fi
+          FILE_VERSION="$(tr -d ' \r\n' < VERSION)"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "$FILE_VERSION" != "$VERSION" ]]; then
+            echo "::warning::Tag v$VERSION does not match VERSION file ($FILE_VERSION)"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VERSION"
+
+      - name: Check EFI folder
+        run: python3 .github/scripts/check_efi.py
+
+      - name: Validate config.plist with ocvalidate
+        env:
+          OC_VERSION: 1.0.8
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/oc.zip "https://github.com/acidanthera/OpenCorePkg/releases/download/${OC_VERSION}/OpenCore-${OC_VERSION}-RELEASE.zip"
+          unzip -q /tmp/oc.zip "Utilities/ocvalidate/ocvalidate.linux" -d /tmp/oc
+          chmod +x /tmp/oc/Utilities/ocvalidate/ocvalidate.linux
+          for cfg in "config.plist" "config-SurfacePro4-i3&i5.plist" "config-SurfacePro4-i7.plist" "config-SurfaceBook.plist"; do
+            echo "== $cfg"
+            /tmp/oc/Utilities/ocvalidate/ocvalidate.linux "EFI/OC/$cfg"
+          done
+
+      - name: Package EFI
+        id: pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.ver.outputs.version }}"
+          ASSET="EFI-v${VERSION}.zip"
+          zip -r -9 "$ASSET" EFI -x '*.DS_Store' > /dev/null
+          sha256sum "$ASSET" > "${ASSET}.sha256"
+          ls -lh "$ASSET" "${ASSET}.sha256"
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3.1.1
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: ${{ steps.ver.outputs.tag }} — macOS 15 Sequoia EFI
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            ${{ steps.pkg.outputs.asset }}
+            ${{ steps.pkg.outputs.asset }}.sha256
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
